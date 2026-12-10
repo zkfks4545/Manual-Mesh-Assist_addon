@@ -1,0 +1,11 @@
+# Python
+__pycache__/
+*.pyc
+
+# Blender
+*.blend1
+*.blend@
+
+# 로컬 설정
+.claude/settings.local.json
+.env
