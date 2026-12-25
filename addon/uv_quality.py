@@ -17,10 +17,18 @@ def effective_margin(margin, islands):
     return min(margin, _MARGIN_BUDGET / max(islands, 1))
 
 
-def count_islands(me):
-    """심으로 나뉘는 (숨기지 않은) 면 덩어리 수."""
+def _uv_split(edge, layer):
+    """이 모서리에서 양쪽 면의 UV가 이어지지 않는지."""
+    uvs = [{loop.vert: loop[layer].uv, loop.link_loop_next.vert: loop.link_loop_next[layer].uv}
+           for loop in edge.link_loops]
+    return any((uv[v] - uvs[0][v]).length > 1e-6 for uv in uvs[1:] for v in edge.verts)
+
+
+def count_islands(me, by_uv=False):
+    """(숨기지 않은) 면 덩어리 수. 심으로 나누거나, by_uv면 실제 UV가 끊긴 곳으로 나눈다."""
     bm = bmesh.new()
     bm.from_mesh(me)
+    layer = bm.loops.layers.uv.active if by_uv else None
     seen, count = set(), 0
     for start in bm.faces:
         if start.hide or start in seen:
@@ -30,7 +38,7 @@ def count_islands(me):
         stack = [start]
         while stack:
             for edge in stack.pop().edges:
-                if edge.seam:
+                if _uv_split(edge, layer) if by_uv else edge.seam:
                     continue
                 for face in edge.link_faces:
                     if not face.hide and face not in seen:
@@ -88,9 +96,9 @@ def analyze(me):
 
     warnings = []
     if squashed > _MAX_SQUASHED:
-        warnings.append(f"찌그러진 면적 {squashed:.0%}: 팔다리 등 둥근 부분에 세로 심을 추가하세요")
+        warnings.append(f"찌그러진 면적 {squashed:.0%}: 팔다리 등 둥근 부분에 세로 심을 추가하거나 Smart UV로 언랩하세요")
     if overlap > _MAX_OVERLAP:
-        warnings.append(f"UV 겹침 약 {overlap:.0%}: 심을 추가하고 다시 언랩하세요")
+        warnings.append(f"UV 겹침 약 {overlap:.0%}: 심을 추가하거나 Smart UV로 언랩하세요")
     if usage < _MIN_USAGE:
         warnings.append(f"UV 사용률 {usage:.1%}로 낮음: 베이크가 흐리거나 검게 나올 수 있습니다")
     return {"usage": usage, "squashed": squashed, "overlap": overlap, "warnings": warnings}

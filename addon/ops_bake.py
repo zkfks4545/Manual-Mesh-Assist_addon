@@ -1,4 +1,6 @@
 import bpy
+import numpy as np
+from mathutils import Vector
 
 from .ops_material import _is_material_shared, invalidate_fill_backups, is_image_shared
 from .ops_prep import PROTECTED_ORIGINAL_MSG, is_protected_original
@@ -6,6 +8,7 @@ from .ops_uv import _CHECKER_MAT_NAME, _PREV_MATS_PROP
 
 _BAKE_NODE_NAME = "ManualAssist_BakeTarget"
 _OWNER_PROP = "manual_local_owner"
+_DISTANCE_SAMPLES = 20000
 
 
 def _resolve_bake_source(c, target):
@@ -150,6 +153,101 @@ def _rollback_targets(target, undo):
         bpy.data.materials.remove(mat)
 
 
+def _bake_resolution(setting, source):
+    if setting != 'AUTO':
+        return int(setting)
+    size = max((max(n.image.size) for s in source.material_slots if s.material and s.material.node_tree
+                for n in s.material.node_tree.nodes if n.type == 'TEX_IMAGE' and n.image), default=0)
+    # 텍스처가 없거나 크기를 읽을 수 없으면(파일 누락) 2048을 쓴다.
+    return next((r for r in (1024, 2048, 4096) if size <= r), 4096) if size else 2048
+
+
+def _surface_points(me, matrix):
+    """표면 전체에 면적 비례로 고르게 뿌린 월드 좌표 점. 면적이 없으면 None.
+
+    면마다 한 점씩 재면 잘게 나뉜 작은 면이 넓은 면의 거리를 가린다.
+    """
+    me.calc_loop_triangles()
+    co = np.empty(len(me.vertices) * 3, dtype=np.float32)
+    me.vertices.foreach_get("co", co)
+    mat = np.array(matrix)
+    co = co.reshape(-1, 3) @ mat[:3, :3].T + mat[:3, 3]
+    idx = np.empty(len(me.loop_triangles) * 3, dtype=np.int32)
+    me.loop_triangles.foreach_get("vertices", idx)
+    tri = co[idx.reshape(-1, 3)]
+    e1, e2 = tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]
+    area = np.linalg.norm(np.cross(e1, e2), axis=1)
+    if not area.sum() > 0:
+        return None
+    rng = np.random.default_rng(0)  # 같은 입력이면 같은 결과
+    pick = rng.choice(len(tri), _DISTANCE_SAMPLES, p=area / area.sum())
+    r = rng.random((_DISTANCE_SAMPLES, 2))
+    flip = r.sum(axis=1) > 1
+    r[flip] = 1 - r[flip]
+    return tri[pick, 0] + e1[pick] * r[:, :1] + e2[pick] * r[:, 1:]
+
+
+def _measured_distance(c, source, target):
+    """대상 표면에서 원본까지 실제로 잰 거리로 정한 (케이지 확장, 최대 레이 거리).
+
+    케이지 확장은 대상 로컬 단위, 레이 거리는 월드 단위로 적용된다. 잴 수 없으면 None.
+    """
+    c.view_layer.update()
+    depsgraph = c.evaluated_depsgraph_get()
+    src, tgt = source.evaluated_get(depsgraph), target.evaluated_get(depsgraph)
+    scale = [abs(v) for v in tgt.matrix_world.to_scale()]
+    if min(scale) == 0 or src.matrix_world.determinant() == 0 or not len(src.data.polygons):
+        return None
+    points = _surface_points(tgt.data, tgt.matrix_world)
+    if points is None:
+        return None
+    to_src = src.matrix_world.inverted()
+    dists = []
+    for co in map(Vector, points):
+        ok, loc, _no, _idx = src.closest_point_on_mesh(to_src @ co)
+        if ok:
+            dists.append((src.matrix_world @ loc - co).length)
+    if not dists:
+        return None
+    # 원본에 구멍이 있는 등 유난히 먼 1%는 제외한다 (그 부분은 사용자 거리로 구운 결과가 남는다).
+    reach = max(2 * float(np.percentile(dists, 99)), 1e-4 * max(tgt.dimensions))
+    extrusion = reach / min(scale)
+    return extrusion, extrusion * max(scale) + reach
+
+
+def _read_pixels(img):
+    buf = np.empty(len(img.pixels), dtype=np.float32)
+    img.pixels.foreach_get(buf)
+    return buf.reshape(-1, 4)
+
+
+def _fill_margin(pixels, width, margin):
+    """구워진(알파가 있는) 영역의 가장자리 색을 margin 픽셀만큼 바깥으로 번지게 한다 (제자리 수정)."""
+    height = len(pixels) // width
+    filled = pixels[:, 3] > 0
+    frontier = np.flatnonzero(filled)
+
+    def neighbours(idx):
+        x, y = idx % width, idx // width
+        for ok, step in ((x > 0, -1), (x < width - 1, 1), (y > 0, -width), (y < height - 1, width)):
+            yield ok, idx + step
+
+    for _ in range(margin):
+        near = np.concatenate([n[ok] for ok, n in neighbours(frontier)])
+        frontier = np.unique(near[~filled[near]])
+        if not len(frontier):
+            break
+        total = np.zeros((len(frontier), 4), dtype=np.float32)
+        count = np.zeros(len(frontier), dtype=np.float32)
+        for ok, n in neighbours(frontier):
+            use = np.flatnonzero(ok)
+            use = use[filled[n[use]]]
+            total[use] += pixels[n[use]]
+            count[use] += 1
+        pixels[frontier] = total / count[:, None]
+        filled[frontier] = True
+
+
 def _run_bake():
     bpy.ops.object.bake(type='DIFFUSE')
 
@@ -190,7 +288,7 @@ class MANUAL_OT_bake_base_color(bpy.types.Operator):
             return {'CANCELLED'}
 
         settings = c.scene.manual_assist
-        res = int(settings.bake_resolution)
+        res = _bake_resolution(settings.bake_resolution, source)
         img, replaced_img, created_img = _bake_image_for(target, res)
         prepared, target_undo = _prepare_targets(target, img)
 
@@ -202,6 +300,7 @@ class MANUAL_OT_bake_base_color(bpy.types.Operator):
         prev_engine = scene.render.engine
         prev_device = scene.cycles.device if hasattr(scene, "cycles") else 'CPU'
         prev_samples = scene.cycles.samples if hasattr(scene, "cycles") else 1
+        prev_auto_tile = scene.cycles.use_auto_tile if hasattr(scene, "cycles") else True
         prev_src_hide = source.hide_get()
         prev_src_vp = source.hide_viewport
         prev_src_render = source.hide_render
@@ -220,6 +319,7 @@ class MANUAL_OT_bake_base_color(bpy.types.Operator):
         prev_extrusion = bake_settings.cage_extrusion
         prev_ray = bake_settings.max_ray_distance
         prev_target = bake_settings.target
+        prev_clear = bake_settings.use_clear
 
         error = None
         try:
@@ -233,12 +333,15 @@ class MANUAL_OT_bake_base_color(bpy.types.Operator):
             scene.render.engine = 'CYCLES'
             scene.cycles.device = 'CPU'
             scene.cycles.samples = 1
+            # 큰 베이크의 타일 임시 파일은 디스크가 가득 차면 오류 없이 깨진 결과를 남긴다.
+            scene.cycles.use_auto_tile = False
 
             bake_settings.target = 'IMAGE_TEXTURES'
             bake_settings.use_selected_to_active = True
             bake_settings.use_pass_direct = False
             bake_settings.use_pass_indirect = False
             bake_settings.use_pass_color = True
+            bake_settings.use_clear = True
             bake_settings.margin = int(settings.bake_margin)
             bake_settings.cage_extrusion = float(settings.bake_cage_extrusion)
             bake_settings.max_ray_distance = float(settings.bake_max_ray_distance)
@@ -249,7 +352,24 @@ class MANUAL_OT_bake_base_color(bpy.types.Operator):
             target.select_set(True)
             c.view_layer.objects.active = target
 
-            _run_bake()
+            measured = _measured_distance(c, source, target) if settings.bake_auto_distance else None
+            if measured is None:
+                _run_bake()
+            else:
+                # 넓은 거리는 옆에 있는 다른 면의 색을 집어올 수 있다. 실제 거리로 한 번 더 굽고,
+                # 닿지 않은 픽셀만 사용자 거리의 결과로 채운다. Blender의 마진은 닿지 않은 픽셀까지
+                # 덮으므로 두 번 모두 마진 없이 굽고 합친 뒤에 채운다.
+                bake_settings.margin = 0
+                _run_bake()
+                wide = _read_pixels(img)
+                bake_settings.cage_extrusion, bake_settings.max_ray_distance = measured
+                _run_bake()
+                pixels = _read_pixels(img)
+                missed = pixels[:, 3] == 0
+                pixels[missed] = wide[missed]
+                _fill_margin(pixels, img.size[0], int(settings.bake_margin))
+                img.pixels.foreach_set(pixels.ravel())
+                img.update()
         except Exception as exc:  # noqa: BLE001 - 어떤 실패든 대상을 원복하고 CANCELLED로 보고
             error = exc
             _rollback_targets(target, target_undo)
@@ -257,6 +377,7 @@ class MANUAL_OT_bake_base_color(bpy.types.Operator):
                 bpy.data.images.remove(img)
         finally:
             bake_settings.target = prev_target
+            bake_settings.use_clear = prev_clear
             bake_settings.use_selected_to_active = prev_sel_to_act
             bake_settings.use_pass_direct = prev_direct
             bake_settings.use_pass_indirect = prev_indirect
@@ -269,6 +390,7 @@ class MANUAL_OT_bake_base_color(bpy.types.Operator):
             if hasattr(scene, "cycles"):
                 scene.cycles.device = prev_device
                 scene.cycles.samples = prev_samples
+                scene.cycles.use_auto_tile = prev_auto_tile
 
             source.hide_set(prev_src_hide)
             source.hide_viewport = prev_src_vp
@@ -305,7 +427,7 @@ class MANUAL_OT_bake_base_color(bpy.types.Operator):
             msg = str(error).strip().splitlines()[-1] if str(error).strip() else type(error).__name__
             self.report({'WARNING'}, f"베이크 실패, 대상을 원래대로 되돌렸습니다: {msg}")
             return {'CANCELLED'}
-        self.report({'INFO'}, f"'{img.name}' 베이크 완료 (.blend에 팩됨)")
+        self.report({'INFO'}, f"'{img.name}' {res}px 베이크 완료 (.blend에 팩됨)")
         return {'FINISHED'}
 
 

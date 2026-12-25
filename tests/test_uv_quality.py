@@ -115,6 +115,42 @@ def test_edit_mode_and_hidden_faces():
     bpy.ops.object.mode_set(mode='OBJECT')
 
 
+
+# Smart UV 방식: 세로 심이 없어도 찌그러지지 않고, 사용자가 넣은 심은 그대로 남는다. 기본값은 심 방식이다.
+def test_smart_method_unwraps_without_seams():
+    s = C.scene.manual_assist
+    assert s.unwrap_method == 'SEAM'
+    bpy.ops.mesh.primitive_cylinder_add(vertices=24, radius=0.2, depth=4.0)
+    obj = C.object
+    obj.data.edges[0].use_seam = True
+    seams = [e.use_seam for e in obj.data.edges]
+    assert bpy.ops.manual.unwrap_clean() == {'FINISHED'}
+    assert any("Smart UV" in w for w in _warnings(obj)), _warnings(obj)
+    s.unwrap_method = 'SMART'
+    for mode in ('OBJECT', 'EDIT'):
+        bpy.ops.object.mode_set(mode=mode)
+        assert bpy.ops.manual.unwrap_clean() == {'FINISHED'}
+        assert _warnings(obj) == [], (mode, _warnings(obj))
+        assert "Smart UV" in obj["_manual_uv_line"], obj["_manual_uv_line"]
+    bpy.ops.object.mode_set(mode='OBJECT')
+    assert [e.use_seam for e in obj.data.edges] == seams
+
+
+# Smart UV도 조각이 많으면 여백을 줄인다. 조각 수는 심이 아니라 실제 UV로 센다.
+def test_smart_method_limits_margin_by_uv_islands():
+    obj = _loose_quads(60)
+    s = C.scene.manual_assist
+    s.unwrap_method = 'SMART'
+    s.uv_margin = 0.02
+    assert bpy.ops.manual.unwrap_clean() == {'FINISHED'}
+    assert "조각 3,600 " in obj["_manual_uv_line"], obj["_manual_uv_line"]
+    assert _uv_area(obj.data) > 0.2, _uv_area(obj.data)
+    bpy.ops.mesh.primitive_cube_add()
+    cube = C.object
+    assert bpy.ops.manual.unwrap_clean() == {'FINISHED'}
+    assert "조각 6 " in cube["_manual_uv_line"], cube["_manual_uv_line"]
+
+
 TESTS = [v for k, v in list(globals().items()) if k.startswith("test_")]
 
 if __name__ == "__main__":

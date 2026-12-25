@@ -48,6 +48,15 @@ class ManualAssistSettings(bpy.types.PropertyGroup):
         max=179.0,
         precision=1,
     )
+    unwrap_method: EnumProperty(
+        name="언랩 방식",
+        description="메시를 UV로 펼치는 방식",
+        items=[
+            ('SEAM', "심 기준", "표시한 심을 따라 펼칩니다. 조각이 적어 UV를 보며 칠하기 좋습니다"),
+            ('SMART', "Smart UV", "심 없이 면 각도로 나눠 펼칩니다. 색이 덜 뭉개지지만 조각이 많아집니다. 심은 바꾸지 않습니다"),
+        ],
+        default='SEAM',
+    )
     uv_margin: FloatProperty(
         name="UV 여백",
         description="UV 언랩 시 아일랜드 간 여백. 조각이 많으면 언랩할 때 자동으로 줄여 씁니다",
@@ -66,11 +75,12 @@ class ManualAssistSettings(bpy.types.PropertyGroup):
         name="해상도",
         description="새로 베이크할 BaseColor 이미지 크기",
         items=[
+            ('AUTO', "원본에 맞춤", "원본의 가장 큰 텍스처 크기에 맞춥니다 (1024~4096)"),
             ('1024', "1024", "1024 x 1024"),
             ('2048', "2048", "2048 x 2048"),
             ('4096', "4096", "4096 x 4096"),
         ],
-        default='2048',
+        default='AUTO',
     )
     bake_margin: IntProperty(
         name="베이크 마진(px)",
@@ -78,6 +88,12 @@ class ManualAssistSettings(bpy.types.PropertyGroup):
         default=16,
         min=0,
         max=64,
+    )
+    bake_auto_distance: BoolProperty(
+        name="거리 자동",
+        description="원본까지의 거리를 재서 한 번 더 베이크해 옆에 있는 다른 면의 색이 섞이지 않게 합니다. "
+                    "닿지 않는 부분은 아래 거리로 구운 색을 씁니다",
+        default=True,
     )
     bake_cage_extrusion: FloatProperty(
         name="케이지 확장",

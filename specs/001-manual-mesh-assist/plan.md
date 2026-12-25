@@ -35,4 +35,5 @@ tests/
   test_review_fixes.py
   test_workflow_combinations.py
   test_uv_quality.py
+  test_bake_distance.py
 ```
