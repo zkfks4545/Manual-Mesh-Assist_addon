@@ -50,7 +50,7 @@ class ManualAssistSettings(bpy.types.PropertyGroup):
     )
     uv_margin: FloatProperty(
         name="UV 여백",
-        description="UV 언랩 시 아일랜드 간 여백",
+        description="UV 언랩 시 아일랜드 간 여백. 조각이 많으면 언랩할 때 자동으로 줄여 씁니다",
         default=0.02,
         min=0.0,
         max=0.2,

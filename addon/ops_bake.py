@@ -183,6 +183,12 @@ class MANUAL_OT_bake_base_color(bpy.types.Operator):
             self.report({'WARNING'}, f"베이크 원본 '{source.name}'이 현재 뷰 레이어에 없습니다 (컬렉션 제외 해제 필요)")
             return {'CANCELLED'}
 
+        if _PREV_MATS_PROP in source or any(
+            s.material is not None and s.material.name == _CHECKER_MAT_NAME for s in source.material_slots
+        ):
+            self.report({'WARNING'}, f"베이크 원본 '{source.name}'에 UV 체커가 켜져 있습니다. 끈 뒤 베이크하세요")
+            return {'CANCELLED'}
+
         settings = c.scene.manual_assist
         res = int(settings.bake_resolution)
         img, replaced_img, created_img = _bake_image_for(target, res)

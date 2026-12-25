@@ -19,7 +19,15 @@ def _collect_object_images(obj):
     return images
 
 
-def _upstream_image_nodes(socket):
+# Factor 입력이 색이 아니라 섞는 비율(마스크)인 노드. ColorRamp의 Fac은 색 경로라 넣지 않는다.
+_MASK_FACTOR_NODES = {'MIX', 'MIX_RGB', 'HUE_SAT', 'INVERT', 'CURVE_RGB'}
+
+
+def _is_mask_input(node, socket):
+    return node.type in _MASK_FACTOR_NODES and socket.name in {"Factor", "Fac"}
+
+
+def _upstream_image_nodes(socket, skip_masks=False):
     """입력 소켓 위쪽(연결된 노드들)을 거슬러 올라가며 이미지 노드를 가까운 순서로 모은다."""
     found, seen, queue = [], set(), [l.from_node for l in socket.links]
     while queue:
@@ -31,6 +39,8 @@ def _upstream_image_nodes(socket):
             found.append(node)
             continue
         for inp in node.inputs:
+            if skip_masks and _is_mask_input(node, inp):
+                continue
             queue.extend(l.from_node for l in inp.links)
     return found
 
@@ -43,10 +53,10 @@ def _material_base_image(mat):
     bsdf = next((n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'), None)
     if bsdf is not None:
         base_in = bsdf.inputs.get("Base Color")
-        if base_in is not None:
-            nodes = _upstream_image_nodes(base_in)
-            if nodes:
-                return nodes[0].image
+        if base_in is not None and base_in.is_linked:
+            # 연결은 있는데 색 이미지가 없으면(마스크·버텍스 컬러 등) 다른 이미지로 대신하지 않는다.
+            nodes = _upstream_image_nodes(base_in, skip_masks=True)
+            return nodes[0].image if nodes else None
         normal_in = bsdf.inputs.get("Normal")
         excluded = {n.name for n in _upstream_image_nodes(normal_in)} if normal_in is not None else set()
     else:
@@ -325,6 +335,9 @@ class MANUAL_OT_clear_normal_link(bpy.types.Operator):
 
     def execute(self, c):
         obj = c.object
+        if is_protected_original(obj):
+            self.report({'WARNING'}, PROTECTED_ORIGINAL_MSG)
+            return {'CANCELLED'}
         for slot in obj.material_slots:
             mat = slot.material
             if mat is None or not mat.node_tree:
@@ -367,6 +380,9 @@ class MANUAL_OT_fill_faces_solid_color(bpy.types.Operator):
 
     def execute(self, c):
         obj = c.object
+        if is_protected_original(obj):
+            self.report({'WARNING'}, PROTECTED_ORIGINAL_MSG)
+            return {'CANCELLED'}
         bm = bmesh.from_edit_mesh(obj.data)
         selected_faces = [f for f in bm.faces if f.select]
 
@@ -476,6 +492,9 @@ class MANUAL_OT_enter_texture_paint(bpy.types.Operator):
 
     def execute(self, c):
         obj = c.object
+        if is_protected_original(obj):
+            self.report({'WARNING'}, PROTECTED_ORIGINAL_MSG)
+            return {'CANCELLED'}
         imgs = _collect_object_images(obj)
         if not imgs:
             self.report({'WARNING'}, "페인트할 이미지가 없습니다. 먼저 베이크하거나 재질을 연결하세요")

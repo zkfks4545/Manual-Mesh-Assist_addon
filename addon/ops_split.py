@@ -5,6 +5,7 @@ import bpy
 import bmesh
 
 from .ops_material import _material_base_image
+from .ops_prep import PROTECTED_ORIGINAL_MSG, is_protected_original
 
 
 def _find_base_color_image(obj, mat_index):
@@ -74,6 +75,9 @@ class MANUAL_OT_split(bpy.types.Operator):
 
     def execute(self, c):
         obj = c.object
+        if is_protected_original(obj):
+            self.report({'WARNING'}, PROTECTED_ORIGINAL_MSG)
+            return {'CANCELLED'}
         mesh = bmesh.from_edit_mesh(obj.data)
         count = sum(f.select for f in mesh.faces)
         if not 0 < count < len(mesh.faces):

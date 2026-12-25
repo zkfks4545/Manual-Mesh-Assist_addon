@@ -34,4 +34,5 @@ tests/
   test_integration_pipeline.py
   test_review_fixes.py
   test_workflow_combinations.py
+  test_uv_quality.py
 ```

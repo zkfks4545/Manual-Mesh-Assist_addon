@@ -2,6 +2,14 @@ import json
 import bpy
 
 
+def _draw_warnings(box, obj, key):
+    try:
+        for warn in json.loads(obj.get(key) or "[]"):
+            box.label(text=warn, icon='ERROR')
+    except ValueError:
+        pass
+
+
 class MANUAL_PT_tools(bpy.types.Panel):
     bl_label = "메시 수동 수정"
     bl_space_type = 'VIEW_3D'
@@ -26,13 +34,7 @@ class MANUAL_PT_tools(bpy.types.Panel):
             stats_line = obj.get("_manual_stats_line")
             if stats_line:
                 box.label(text=stats_line)
-            raw_warnings = obj.get("_manual_stats_warnings")
-            if raw_warnings:
-                try:
-                    for warn in json.loads(raw_warnings):
-                        box.label(text=warn, icon='ERROR')
-                except Exception:
-                    pass
+            _draw_warnings(box, obj, "_manual_stats_warnings")
         row = box.row(align=True)
         row.prop(settings, "merge_distance")
         row.operator("manual.cleanup_mesh", text="병합")
@@ -66,6 +68,9 @@ class MANUAL_PT_tools(bpy.types.Panel):
         row = box.row(align=True)
         row.operator("manual.mark_seam_by_angle", text="심 초안")
         row.operator("manual.unwrap_clean", text="언랩")
+        if obj is not None and obj.get("_manual_uv_line"):
+            box.label(text=obj["_manual_uv_line"])
+            _draw_warnings(box, obj, "_manual_uv_warnings")
         box.operator("manual.toggle_uv_checker")
 
         # 5. 베이크 (Bake)

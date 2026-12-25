@@ -198,6 +198,9 @@ class MANUAL_OT_cleanup_mesh(bpy.types.Operator):
 
     def execute(self, c):
         obj = c.object
+        if is_protected_original(obj):
+            self.report({'WARNING'}, PROTECTED_ORIGINAL_MSG)
+            return {'CANCELLED'}
         dist = getattr(c.scene.manual_assist, "merge_distance", 0.0001)
         prev_mode = obj.mode
         if prev_mode != 'OBJECT':

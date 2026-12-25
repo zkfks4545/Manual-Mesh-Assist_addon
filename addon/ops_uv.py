@@ -3,6 +3,7 @@ import math
 import bpy
 import bmesh
 
+from . import uv_quality
 from .ops_prep import PROTECTED_ORIGINAL_MSG, is_protected_original
 
 
@@ -117,7 +118,12 @@ class MANUAL_OT_unwrap_clean(bpy.types.Operator):
 
         try:
             bpy.ops.mesh.select_all(action='SELECT')
-            result = bpy.ops.uv.unwrap(method='ANGLE_BASED', margin=margin)
+            obj.update_from_editmode()
+            islands = uv_quality.count_islands(obj.data)
+            # 조각이 많으면 여백이 UV 공간을 다 차지하므로 이번 언랩에만 줄여 쓴다 (설정값은 유지).
+            used_margin = uv_quality.effective_margin(margin, islands)
+            result = bpy.ops.uv.unwrap(method='ANGLE_BASED', margin=used_margin)
+            obj.update_from_editmode()
         finally:
             if prev_mode != 'EDIT':
                 bpy.ops.object.mode_set(mode=prev_mode)
@@ -125,7 +131,26 @@ class MANUAL_OT_unwrap_clean(bpy.types.Operator):
                     if o.name in c.view_layer.objects:
                         o.select_set(True)
                 c.view_layer.objects.active = obj
+        if result == {'FINISHED'}:
+            self._report_quality(obj, islands, margin, used_margin)
         return result
+
+    def _report_quality(self, obj, islands, margin, used_margin):
+        # 편집 모드에서는 메시의 UV·숨김 데이터를 읽을 수 없어 임시 사본으로 판정한다.
+        snapshot = obj.data.copy()
+        try:
+            quality = uv_quality.analyze(snapshot)
+        finally:
+            bpy.data.meshes.remove(snapshot)
+        line = f"언랩: 조각 {islands:,} · 사용률 {quality['usage']:.0%}"
+        if used_margin < margin:
+            line += f" · 여백 {used_margin:.2g}로 자동 축소"
+        obj["_manual_uv_line"] = line
+        obj["_manual_uv_warnings"] = json.dumps(quality["warnings"], ensure_ascii=False)
+        if quality["warnings"]:
+            self.report({'WARNING'}, " / ".join(quality["warnings"]))
+        else:
+            self.report({'INFO'}, line)
 
 
 class MANUAL_OT_toggle_uv_checker(bpy.types.Operator):

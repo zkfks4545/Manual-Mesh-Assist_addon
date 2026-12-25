@@ -3,11 +3,19 @@ import bpy
 import bmesh
 
 _PREV_SNAP_PROP = "_manual_prev_snap"      # 씬: 첫 리토폴 시작 전 스냅 설정
-_ACTIVE_PROP = "_manual_retopo_active"     # 오브젝트: 마무리 전인 리토폴 표시
+_ACTIVE_PROP = "_manual_retopo_active"     # 오브젝트: 마무리 전인 리토폴 표시(값 = 자기 이름)
 
 
-def _active_retopos(exclude=None):
-    return [o for o in bpy.data.objects if o is not exclude and o.get(_ACTIVE_PROP)]
+def _is_active_retopo(obj):
+    # Shift+D 복제본에는 원래 오브젝트의 이름이 복사되어 자기 이름과 다르므로 세지 않는다.
+    # 0.2.6은 이름 대신 True를 기록했다.
+    mark = obj.get(_ACTIVE_PROP)
+    return mark == obj.name if isinstance(mark, str) else bool(mark)
+
+
+def _active_retopos(scene, exclude=None):
+    """이 씬에서 마무리 전인 리토폴 (스냅 설정·기록이 씬 단위이므로 다른 씬은 세지 않는다)."""
+    return [o for o in scene.objects if o is not exclude and _is_active_retopo(o)]
 
 
 def _restore_snap(scene, raw):
@@ -72,13 +80,13 @@ class MANUAL_OT_start_retopo(bpy.types.Operator):
         # 기록이 남아 있는데 진행 중인 리토폴이 없으면(마무리 없이 삭제된 경우) 현재 값이 리토폴용
         # 설정 그대로일 때만 이전 기록을 유지하고, 사용자가 바꾼 값이면 새로 기록한다.
         stale_retopo_state = ts.use_snap and set(ts.snap_elements) == {'FACE_PROJECT'}
-        if _PREV_SNAP_PROP not in c.scene or (not _active_retopos(exclude=retopo) and not stale_retopo_state):
+        if _PREV_SNAP_PROP not in c.scene or (not _active_retopos(c.scene, exclude=retopo) and not stale_retopo_state):
             c.scene[_PREV_SNAP_PROP] = json.dumps({
                 "use_snap": ts.use_snap,
                 "snap_elements": sorted(ts.snap_elements),
                 "use_snap_backface_culling": ts.use_snap_backface_culling,
             })
-        retopo[_ACTIVE_PROP] = True
+        retopo[_ACTIVE_PROP] = retopo.name
         ts.use_snap = True
         ts.snap_elements = {'FACE_PROJECT'}
         ts.use_snap_backface_culling = True
@@ -144,7 +152,7 @@ class MANUAL_OT_finish_retopo(bpy.types.Operator):
                 c.scene[_PREV_SNAP_PROP] = obj[_PREV_SNAP_PROP]
             del obj[_PREV_SNAP_PROP]
             was_active = True
-        if was_active and not _active_retopos() and _PREV_SNAP_PROP in c.scene:
+        if was_active and not _active_retopos(c.scene) and _PREV_SNAP_PROP in c.scene:
             _restore_snap(c.scene, c.scene[_PREV_SNAP_PROP])
             del c.scene[_PREV_SNAP_PROP]
         return {'FINISHED'}

@@ -1,6 +1,6 @@
 """작업 단계 사이의 조합(재질 여러 개, 다중 선택, 재베이크, 체커+베이크, 이름 충돌 등) 회귀 테스트.
 
-Blender 5.2.0 LTS 백그라운드 전용. 2차 독립 리뷰(0.2.4)에서 재현된 결함 9건을 다룬다.
+Blender 5.2.0 LTS 백그라운드 전용. 2~4차 독립 리뷰(0.2.4~0.2.6)에서 재현된 결함을 다룬다.
 """
 import os
 import pathlib
@@ -500,6 +500,173 @@ def test_hidden_original_is_protected_from_modifying_operators():
     assert bpy.ops.manual.make_material_local() == {'FINISHED'}
 
 
+def _select_first_face(obj):
+    import bmesh
+    bpy.ops.object.mode_set(mode='EDIT')
+    C.tool_settings.mesh_select_mode = (False, False, True)
+    bpy.ops.mesh.select_all(action='DESELECT')
+    bm = bmesh.from_edit_mesh(obj.data)
+    bm.faces.ensure_lookup_table()
+    bm.faces[0].select = True
+    bmesh.update_edit_mesh(obj.data)
+
+
+# KI-01: 노멀 연결 해제는 보호 대상 원본의 재질을 바꾸지 않는다.
+def test_clear_normal_link_refuses_protected_original():
+    m = _mat("K1Mat", _solid("K1Img", (1.0, 0.0, 0.0)))
+    nt = m.node_tree
+    bsdf = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED')
+    nmap = nt.nodes.new('ShaderNodeNormalMap')
+    nt.links.new(nmap.outputs['Normal'], bsdf.inputs['Normal'])
+    orig = _cube("K1")
+    orig.data.materials.append(m)
+    _active(orig)
+    assert bpy.ops.manual.copy_mesh() == {'FINISHED'}
+    work = C.object
+    assert bpy.ops.manual.make_material_local() == {'FINISHED'}
+    orig.hide_set(False)
+    _active(orig)
+    assert bpy.ops.manual.clear_normal_link() == {'CANCELLED'}
+    assert bsdf.inputs['Normal'].is_linked
+    _active(work)
+    assert bpy.ops.manual.clear_normal_link() == {'FINISHED'}
+    work_bsdf = next(n for n in work.material_slots[0].material.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
+    assert not work_bsdf.inputs['Normal'].is_linked
+
+
+# KI-02: 작업본을 다시 복제하면 숨겨진 작업본도 보호 대상이며 메시·이미지가 바뀌지 않는다.
+def test_protected_work_copy_refuses_mesh_and_image_edits():
+    orig = _cube("K2")
+    orig.data.materials.append(_mat("K2Mat", _solid("K2Img", (0.2, 0.2, 0.2))))
+    _active(orig)
+    assert bpy.ops.manual.copy_mesh() == {'FINISHED'}
+    work = C.object
+    assert bpy.ops.manual.make_material_local() == {'FINISHED'}
+    assert bpy.ops.manual.copy_mesh() == {'FINISHED'}
+    work2 = C.object
+    assert bpy.ops.manual.make_material_local() == {'FINISHED'}
+    work_img = _base_image(work.material_slots[0].material)
+    before = _pixels(work_img).copy()
+
+    work.hide_set(False)
+    _active(work)
+    C.scene.manual_assist.merge_distance = 0.0001
+    assert bpy.ops.manual.cleanup_mesh() == {'CANCELLED'}
+    assert _fill_all(work) == {'CANCELLED'}
+    _active(work)
+    assert bpy.ops.manual.enter_texture_paint() == {'CANCELLED'}
+    assert np.array_equal(_pixels(work_img), before)
+    for obj, expected in ((work, {'CANCELLED'}), (work2, {'FINISHED'})):
+        _active(obj)
+        _select_first_face(obj)
+        assert bpy.ops.manual.split_faces() == expected, obj.name
+        bpy.ops.object.mode_set(mode='OBJECT')
+    assert (len(work.data.polygons), len(work2.data.polygons)) == (6, 5)
+
+
+# KI-03: 베이크 소스에 체커가 켜져 있으면 체커 무늬를 굽지 않고 거부한다.
+def test_bake_refuses_while_source_checker_on():
+    src = _cube("K3Src")
+    src.data.materials.append(_mat("K3Mat", _solid("K3Img", (0.0, 1.0, 0.0))))
+    C.scene.manual_assist.bake_source = src
+    _bake_settings()
+    _active(src)
+    assert bpy.ops.manual.toggle_uv_checker() == {'FINISHED'}
+    tgt = _cube("K3Tgt", 2.05)
+    _active(tgt)
+    assert bpy.ops.manual.bake_base_color() == {'CANCELLED'}
+    assert "K3Tgt_BaseColor" not in bpy.data.images and len(tgt.material_slots) == 0
+    _active(src)
+    assert bpy.ops.manual.toggle_uv_checker() == {'FINISHED'}
+    _active(tgt)
+    assert bpy.ops.manual.bake_base_color() == {'FINISHED'}
+    mean = _painted_mean(bpy.data.images["K3Tgt_BaseColor"])
+    assert mean[1] > 0.9 and mean[0] < 0.1, mean
+
+
+# KI-04: Factor에 연결된 마스크는 BaseColor로 고르지 않는다. ColorRamp의 Fac은 색 경로이므로 추적한다.
+def test_factor_mask_is_not_base_color():
+    from addon import ops_material
+    mask, albedo = _solid("DirtMask", (1, 1, 1)), _solid("Albedo", (0.2, 0.2, 0.2))
+
+    def build(name, node_type, factor, color=None):
+        m = bpy.data.materials.new(name)
+        nt = m.node_tree
+        bsdf = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED')
+        node = nt.nodes.new(node_type)
+        if node_type == 'ShaderNodeMix':
+            node.data_type = 'RGBA'
+        sockets = [i for i in node.inputs if i.enabled]
+        links = [(factor, sockets[0])]
+        if color is not None:
+            links.append((color, next(i for i in sockets if i.type == 'RGBA')))
+        for img, sock in links:
+            tex = nt.nodes.new('ShaderNodeTexImage')
+            tex.image = img
+            nt.links.new(tex.outputs['Color'], sock)
+        nt.links.new(next(o for o in node.outputs if o.enabled), bsdf.inputs['Base Color'])
+        return ops_material._material_base_image(m)
+
+    assert build("K4Mix", 'ShaderNodeMix', mask, albedo) == albedo
+    assert build("K4MixOnlyMask", 'ShaderNodeMix', mask) is None
+    assert build("K4Ramp", 'ShaderNodeValToRGB', albedo) == albedo
+
+
+# KI-05: 진행 중 리토폴을 복제해 두거나 다른 씬에 진행 중 리토폴이 있어도 스냅이 복원된다.
+def test_duplicated_retopo_does_not_block_snap_restore():
+    original = (False, {'INCREMENT'}, False)
+
+    def set_snap(ts):
+        ts.use_snap, ts.snap_elements, ts.use_snap_backface_culling = original
+
+    def snap(ts):
+        return ts.use_snap, set(ts.snap_elements), ts.use_snap_backface_culling
+
+    def start_and_duplicate(name):
+        _active(_cube(name))
+        assert bpy.ops.manual.start_retopo() == {'FINISHED'}
+        retopo = C.object
+        _active(retopo)
+        bpy.ops.object.duplicate()
+        return retopo, C.object
+
+    ts = C.scene.tool_settings
+    set_snap(ts)
+    retopo, dup = start_and_duplicate("K5A")
+    _active(dup)
+    assert bpy.ops.manual.finish_retopo() == {'FINISHED'}
+    assert ts.use_snap, "복제본만 마무리했으면 원래 리토폴은 아직 진행 중이다"
+    _active(retopo)
+    assert bpy.ops.manual.finish_retopo() == {'FINISHED'}
+    assert snap(ts) == original
+
+    retopo, dup = start_and_duplicate("K5B")
+    _active(retopo)
+    assert bpy.ops.manual.finish_retopo() == {'FINISHED'}
+    assert snap(ts) == original, "남겨 둔 복제본이 복원을 막았다"
+
+    # 원래 것을 지우고 복제본으로 이어서 작업한 경우
+    retopo, dup = start_and_duplicate("K5C")
+    bpy.data.objects.remove(retopo)
+    _active(dup)
+    assert bpy.ops.manual.finish_retopo() == {'FINISHED'}
+    assert snap(ts) == original
+
+    # 다른 씬의 진행 중 리토폴은 이 씬의 복원을 막지 않는다
+    _active(_cube("K5D"))
+    assert bpy.ops.manual.start_retopo() == {'FINISHED'}
+    bpy.ops.object.mode_set(mode='OBJECT')
+    first = C.window.scene
+    second = bpy.data.scenes.new("K5Second")
+    C.window.scene = second
+    set_snap(second.tool_settings)
+    _active(_cube("K5E"))
+    assert bpy.ops.manual.start_retopo() == {'FINISHED'}
+    assert bpy.ops.manual.finish_retopo() == {'FINISHED'}
+    assert snap(second.tool_settings) == original
+    C.window.scene = first
+
+
 TESTS = [
     test_multi_slot_bake_never_writes_original_texture,
     test_multi_slot_bake_on_local_materials_keeps_local_images,
@@ -517,6 +684,11 @@ TESTS = [
     test_two_concurrent_retopos_restore_original_snap,
     test_rebake_invalidates_fill_backup,
     test_hidden_original_is_protected_from_modifying_operators,
+    test_clear_normal_link_refuses_protected_original,
+    test_protected_work_copy_refuses_mesh_and_image_edits,
+    test_bake_refuses_while_source_checker_on,
+    test_factor_mask_is_not_base_color,
+    test_duplicated_retopo_does_not_block_snap_restore,
 ]
 
 
