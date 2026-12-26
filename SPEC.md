@@ -1,7 +1,7 @@
 # Blender Manual Assist
 - 의도 명세: [docs/intent/blender-manual-assist-addon.md](docs/intent/blender-manual-assist-addon.md)
 - 현행 명세 버전: `0.2.0`
-- 애드온 릴리스: `0.2.9` (명세 0.2.0 범위 내 버그 수정 + 베이크 이미지 자동 팩 + 채우기 되돌리기 + 1~4차 독립 리뷰 결함 수정 + 언랩 품질 경고·여백 자동 조정 + Smart UV 선택 + 베이크 거리·해상도 자동 결정, `manual_mesh_assist-0.2.9.zip`)
+- 애드온 릴리스: `0.2.10` (명세 0.2.0 범위 내 버그 수정 + 베이크 이미지 자동 팩 + 채우기 되돌리기 + 1~4차 독립 리뷰 결함 수정 + 언랩 품질 경고·여백 자동 조정 + Smart UV 선택 + 베이크 거리·해상도 자동 결정 + 0.2.9 검수 결함 수정, `manual_mesh_assist-0.2.10.zip`)
 - 기능 명세: [specs/001-manual-mesh-assist/spec.md](specs/001-manual-mesh-assist/spec.md)
 - 구현 계획: [specs/001-manual-mesh-assist/plan.md](specs/001-manual-mesh-assist/plan.md)
 - 작업 목록: [specs/001-manual-mesh-assist/tasks.md](specs/001-manual-mesh-assist/tasks.md)
@@ -18,7 +18,7 @@
 5. **베이크 (Bake)**: 원본(숨겨진 상태 포함)에서 리토폴 타깃으로 BaseColor 색상 베이크 전송(`manual.bake_base_color`, 원본까지의 거리 자동 측정, 원본 텍스처에 맞춘 해상도).
 6. **머티리얼 수정 (Material)**: 재질·이미지 독립 복제(`manual.make_material_local`), 잘못 연결된 노멀 링크 해제(`manual.clear_normal_link`), 선택 면 UV 영역 단색 채우기(`manual.fill_faces_solid_color`) 및 직전 채우기 되돌리기(`manual.undo_fill`), 텍스처 페인트 전환(`manual.enter_texture_paint`).
 
-공통 보호 규칙: 숨긴 원본(작업본의 `manual_source` 대상)은 변경 기능에서 거부하고, 애드온이 만든 팩 이미지의 수정분은 저장 직전 자동 재팩한다.
+공통 보호 규칙: 숨긴 원본(작업본의 `manual_source` 대상)과 원본의 메시를 함께 쓰는 복제본은 변경 기능에서 거부하고, 애드온이 만든 팩 이미지의 수정분은 저장 직전 자동 재팩한다.
 
 최종 판정은 예시 모델(`Polygonal Chibi Girl`)로 사용자가 직접 수행한다.
 

@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "manual_mesh_assist"
-version = "0.2.9"
+version = "0.2.10"
 name = "Manual Mesh Assist"
 tagline = "Manual-assist workflow: Prep, Split, Retopo, UV, Bake"
 maintainer = "Manual Mesh Assist"

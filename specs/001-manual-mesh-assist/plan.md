@@ -24,6 +24,7 @@ addon/
   ops_split.py
   ops_retopo.py
   ops_uv.py
+  bake_source.py
   ops_bake.py
   ops_material.py
   ui_panel.py
@@ -35,5 +36,6 @@ tests/
   test_review_fixes.py
   test_workflow_combinations.py
   test_uv_quality.py
+  test_audit_029.py
   test_bake_distance.py
 ```

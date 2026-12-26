@@ -9,7 +9,7 @@ from .ops_prep import PROTECTED_ORIGINAL_MSG, is_protected_original
 
 
 def _find_base_color_image(obj, mat_index):
-    mats = obj.data.materials
+    mats = [s.material for s in obj.material_slots]
     if not mats:
         return None
     candidates = []

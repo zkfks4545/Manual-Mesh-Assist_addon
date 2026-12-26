@@ -3,7 +3,7 @@ import numpy as np
 import bpy
 import bmesh
 
-from .ops_prep import is_protected_original, PROTECTED_ORIGINAL_MSG
+from .ops_prep import LIBRARY_LINKED_MSG, PROTECTED_ORIGINAL_MSG, is_library_linked, is_protected_original
 
 
 def _collect_object_images(obj):
@@ -121,13 +121,26 @@ def _fill_pixel_value(fill_color, img):
     return color
 
 
+# UV 체커를 켠 동안 원래 재질을 붙잡아 두는 오브젝트 속성 (ops_uv가 기록)
+PREV_MATS_PROP = "_manual_prev_mats"
+
+
+def _object_materials(obj):
+    """슬롯에 보이는 재질과, UV 체커 때문에 치워 둔 원래 재질."""
+    mats = {s.material for s in obj.material_slots if s.material is not None}
+    record = obj.get(PREV_MATS_PROP)
+    if hasattr(record, "values"):
+        mats.update(v for v in record.values() if isinstance(v, bpy.types.Material))
+    return mats
+
+
 def _is_material_shared(obj, mat):
     if mat is None:
         return False
     for other in bpy.data.objects:
         if other == obj or other.type != 'MESH':
             continue
-        if any(s.material == mat for s in other.material_slots):
+        if mat in _object_materials(other):
             return True
     return False
 
@@ -138,16 +151,15 @@ def is_image_shared(obj, img):
     for other in bpy.data.objects:
         if other == obj or other.type != 'MESH':
             continue
-        for slot in other.material_slots:
-            mat = slot.material
-            if mat is None or not mat.node_tree:
+        for mat in _object_materials(other):
+            if not mat.node_tree:
                 continue
             for node in mat.node_tree.nodes:
                 if node.type == 'TEX_IMAGE' and node.image == img:
                     return True
     # 이 오브젝트 슬롯 밖의 '사용 중인' 재질이 같은 이미지를 참조해도 공유로 본다.
     # 아무도 쓰지 않는 재질(users 0, 예: 재베이크 후 남은 이전 재질)은 세지 않는다.
-    own_mats = {s.material for s in obj.material_slots if s.material is not None}
+    own_mats = _object_materials(obj)
     for mat in bpy.data.materials:
         if mat in own_mats or not mat.node_tree:
             continue
@@ -287,16 +299,19 @@ class MANUAL_OT_make_material_local(bpy.types.Operator):
         if is_protected_original(obj):
             self.report({'WARNING'}, PROTECTED_ORIGINAL_MSG)
             return {'CANCELLED'}
+        if is_library_linked(obj):
+            self.report({'WARNING'}, LIBRARY_LINKED_MSG)
+            return {'CANCELLED'}
         img_map = {}
         mat_map = {}  # 같은 재질이 여러 슬롯에 있어도 한 번만 복제해 같은 복제본을 쓴다
         copied_mats = 0
 
-        for idx, slot in enumerate(obj.material_slots):
+        for slot in obj.material_slots:
             mat = slot.material
             if mat is None:
                 continue
             if mat in mat_map:
-                obj.data.materials[idx] = mat_map[mat]
+                slot.material = mat_map[mat]
                 continue
             if mat.get(_LOCAL_OWNER_PROP) == obj.name and not _is_material_shared(obj, mat):
                 # 이미 이 오브젝트 전용으로 복제된 재질. 이전 버전에서 만든 복제 이미지에 소유 표시만 보충
@@ -316,7 +331,7 @@ class MANUAL_OT_make_material_local(bpy.types.Operator):
                                 src_img, f"{src_img.name}_{obj.name}", obj.name
                             )
                         node.image = img_map[src_img]
-            obj.data.materials[idx] = local_mat
+            slot.material = local_mat
             mat_map[mat] = local_mat
             copied_mats += 1
 

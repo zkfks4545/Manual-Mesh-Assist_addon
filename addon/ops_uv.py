@@ -4,12 +4,13 @@ import bpy
 import bmesh
 
 from . import uv_quality
-from .ops_prep import PROTECTED_ORIGINAL_MSG, is_protected_original
+from .ops_material import PREV_MATS_PROP
+from .ops_prep import LIBRARY_LINKED_MSG, PROTECTED_ORIGINAL_MSG, is_library_linked, is_protected_original
 
 
 _CHECKER_IMG_NAME = "ManualAssist_UVChecker"
 _CHECKER_MAT_NAME = "ManualAssist_UVChecker_Mat"
-_PREV_MATS_PROP = "_manual_prev_mats"
+_PREV_MATS_PROP = PREV_MATS_PROP
 
 
 def _get_or_create_checker_material():
@@ -31,6 +32,48 @@ def _get_or_create_checker_material():
         tex.image = img
         nt.links.new(tex.outputs['Color'], bsdf.inputs['Base Color'])
     return mat
+
+
+def _store_materials(obj):
+    """체커를 끄면 되돌릴 슬롯 재질을 오브젝트에 기록한다.
+
+    이름만 적어 두면 아무도 쓰지 않는 재질이 저장할 때 버려지므로 재질 자체를 가리켜 붙잡아 둔다.
+    """
+    slots = obj.material_slots
+    record = {"count": len(slots), "object_linked": [i for i, s in enumerate(slots) if s.link == 'OBJECT']}
+    record.update({f"mat{i}": s.material for i, s in enumerate(slots) if s.material is not None})
+    obj[_PREV_MATS_PROP] = record
+
+
+def _stored_materials(obj):
+    """(슬롯별 재질, 오브젝트에 연결된 슬롯 번호)."""
+    record = obj[_PREV_MATS_PROP]
+    if hasattr(record, "keys"):
+        return [record.get(f"mat{i}") for i in range(record["count"])], set(record["object_linked"])
+    # 0.2.9까지는 재질 이름만 저장했다.
+    names = json.loads(record) if isinstance(record, str) else list(record)
+    linked = {i for i, s in enumerate(obj.material_slots) if s.link == 'OBJECT'}
+    return [bpy.data.materials.get(name) if name else None for name in names], linked
+
+
+def _reveal_all(obj):
+    """편집 모드의 숨긴 요소를 모두 표시하고, 되돌릴 때 쓸 숨김 상태를 돌려준다."""
+    bm = bmesh.from_edit_mesh(obj.data)
+    hidden = [[e.hide for e in seq] for seq in (bm.verts, bm.edges, bm.faces)]
+    if not any(map(any, hidden)):
+        return None
+    bpy.ops.mesh.reveal(select=False)
+    return hidden
+
+
+def _restore_hidden(obj, hidden):
+    bpy.ops.mesh.select_all(action='DESELECT')
+    bm = bmesh.from_edit_mesh(obj.data)
+    for seq, states in zip((bm.verts, bm.edges, bm.faces), hidden):
+        for elem, state in zip(seq, states):
+            elem.hide = state
+    bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+    bpy.ops.mesh.select_all(action='SELECT')
 
 
 class MANUAL_OT_mark_seam_by_angle(bpy.types.Operator):
@@ -116,7 +159,10 @@ class MANUAL_OT_unwrap_clean(bpy.types.Operator):
             obj.select_set(True)
             bpy.ops.object.mode_set(mode='EDIT')
 
+        hidden = quality = None
         try:
+            # 숨긴 면은 언랩에서 빠져 예전 UV가 새 UV와 겹치고, 베이크 때 서로 덮어쓴다.
+            hidden = _reveal_all(obj)
             bpy.ops.mesh.select_all(action='SELECT')
             obj.update_from_editmode()
             smart = c.scene.manual_assist.unwrap_method == 'SMART'
@@ -138,7 +184,10 @@ class MANUAL_OT_unwrap_clean(bpy.types.Operator):
             else:
                 result = bpy.ops.uv.unwrap(method='ANGLE_BASED', margin=used_margin)
             obj.update_from_editmode()
+            quality = self._analyze(obj)
         finally:
+            if hidden is not None:
+                _restore_hidden(obj, hidden)
             if prev_mode != 'EDIT':
                 bpy.ops.object.mode_set(mode=prev_mode)
                 for o in prev_selected:
@@ -146,19 +195,24 @@ class MANUAL_OT_unwrap_clean(bpy.types.Operator):
                         o.select_set(True)
                 c.view_layer.objects.active = obj
         if result == {'FINISHED'}:
-            self._report_quality(obj, islands, margin, used_margin, smart)
+            self._report_quality(obj, quality, islands, margin, used_margin, smart, hidden is not None)
         return result
 
-    def _report_quality(self, obj, islands, margin, used_margin, smart):
+    @staticmethod
+    def _analyze(obj):
         # 편집 모드에서는 메시의 UV·숨김 데이터를 읽을 수 없어 임시 사본으로 판정한다.
         snapshot = obj.data.copy()
         try:
-            quality = uv_quality.analyze(snapshot)
+            return uv_quality.analyze(snapshot)
         finally:
             bpy.data.meshes.remove(snapshot)
+
+    def _report_quality(self, obj, quality, islands, margin, used_margin, smart, had_hidden):
         line = f"{'Smart UV' if smart else '언랩'}: 조각 {islands:,} · 사용률 {quality['usage']:.0%}"
         if used_margin < margin:
             line += f" · 여백 {used_margin:.2g}로 자동 축소"
+        if had_hidden:
+            line += " · 숨긴 면 포함"
         obj["_manual_uv_line"] = line
         obj["_manual_uv_warnings"] = json.dumps(quality["warnings"], ensure_ascii=False)
         if quality["warnings"]:
@@ -181,18 +235,13 @@ class MANUAL_OT_toggle_uv_checker(bpy.types.Operator):
         mesh = obj.data
 
         if _PREV_MATS_PROP in obj:
-            raw = obj[_PREV_MATS_PROP]
-            prev_names = json.loads(raw) if isinstance(raw, str) else list(raw)
-            prev_mats = [bpy.data.materials.get(name) if name else None for name in prev_names]
+            prev_mats, object_linked = _stored_materials(obj)
             if not prev_mats:
                 mesh.materials.clear()  # 체커 때문에 생긴 슬롯 하나만 제거 (면 번호는 의미 없음)
             elif len(mesh.materials) <= len(prev_mats):
                 # clear()/append()는 모든 면의 material_index를 0으로 만들므로 제자리에서 교체한다.
-                for i, mat in enumerate(prev_mats):
-                    if i < len(mesh.materials):
-                        mesh.materials[i] = mat
-                    else:
-                        mesh.materials.append(mat)
+                for _ in range(len(prev_mats) - len(mesh.materials)):
+                    mesh.materials.append(None)
             else:
                 # 체커 사용 중 슬롯이 늘어난 드문 경우: 면 번호를 저장해 재구성 후 복원
                 # (materials.pop()은 오브젝트 슬롯 수를 갱신하지 않아 사용하지 않는다)
@@ -200,11 +249,14 @@ class MANUAL_OT_toggle_uv_checker(bpy.types.Operator):
                     bpy.ops.object.mode_set(mode='OBJECT')
                 idx = [p.material_index for p in mesh.polygons]
                 mesh.materials.clear()
-                for mat in prev_mats:
-                    mesh.materials.append(mat)
+                for _ in prev_mats:
+                    mesh.materials.append(None)
                 last = len(prev_mats) - 1
                 for p, i in zip(mesh.polygons, idx):
                     p.material_index = min(i, last)
+            for i, (slot, mat) in enumerate(zip(obj.material_slots, prev_mats)):
+                slot.link = 'OBJECT' if i in object_linked else 'DATA'
+                slot.material = mat
             del obj[_PREV_MATS_PROP]
             self.report({'INFO'}, "원래 머티리얼 슬롯으로 복원했습니다")
             return {'FINISHED'}
@@ -212,14 +264,16 @@ class MANUAL_OT_toggle_uv_checker(bpy.types.Operator):
         if is_protected_original(obj):
             self.report({'WARNING'}, PROTECTED_ORIGINAL_MSG)
             return {'CANCELLED'}
-        prev_names = [s.material.name if s.material is not None else "" for s in obj.material_slots]
-        obj[_PREV_MATS_PROP] = json.dumps(prev_names)
+        if is_library_linked(obj):
+            self.report({'WARNING'}, LIBRARY_LINKED_MSG)
+            return {'CANCELLED'}
+        _store_materials(obj)
         checker_mat = _get_or_create_checker_material()
         if len(mesh.materials) == 0:
             mesh.materials.append(checker_mat)
         else:
-            for i in range(len(mesh.materials)):
-                mesh.materials[i] = checker_mat
+            for slot in obj.material_slots:
+                slot.material = checker_mat
         self.report({'INFO'}, "UV 체커 텍스처를 적용했습니다")
         return {'FINISHED'}
 

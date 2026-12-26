@@ -70,10 +70,19 @@ def is_protected_original(obj):
     """다른 작업본·파츠가 원본으로 기록한(manual_source) 오브젝트인지. 숨긴 원본은 변경 기능에서 보호한다."""
     if obj is None:
         return False
-    name = obj.name
-    return any(o is not obj and o.get("manual_source") == name for o in bpy.data.objects)
+    names = {obj.name}
+    if obj.data is not None:
+        # Alt+D 복제본처럼 원본과 메시를 함께 쓰는 오브젝트를 바꾸면 원본도 바뀐다.
+        names.update(o.name for o in bpy.data.objects if o.data == obj.data)
+    return any(o != obj and o.get("manual_source") in names for o in bpy.data.objects)
 
 
+def is_library_linked(obj):
+    """다른 .blend에서 링크해 와 재질 슬롯을 바꿀 수 없는 오브젝트(또는 그런 메시를 쓰는 오브젝트)인지."""
+    return not obj.is_editable or not obj.data.is_editable
+
+
+LIBRARY_LINKED_MSG = "링크된 라이브러리 데이터라 바꿀 수 없습니다. 먼저 로컬로 만드세요 (Object > Relations > Make Local)"
 PROTECTED_ORIGINAL_MSG = "원본 보호: 작업본의 원본 오브젝트입니다. 작업본(_Work)이나 파츠에서 실행하세요"
 
 

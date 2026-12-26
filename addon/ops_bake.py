@@ -3,12 +3,14 @@ import numpy as np
 from mathutils import Vector
 
 from .ops_material import _is_material_shared, invalidate_fill_backups, is_image_shared
-from .ops_prep import PROTECTED_ORIGINAL_MSG, is_protected_original
+from .bake_source import source_colors
+from .ops_prep import LIBRARY_LINKED_MSG, PROTECTED_ORIGINAL_MSG, is_library_linked, is_protected_original
 from .ops_uv import _CHECKER_MAT_NAME, _PREV_MATS_PROP
 
 _BAKE_NODE_NAME = "ManualAssist_BakeTarget"
 _OWNER_PROP = "manual_local_owner"
 _DISTANCE_SAMPLES = 20000
+_FACING = 0.5  # 면 방향에서 60도 안쪽에 있는 원본만 마주 보는 것으로 본다
 
 
 def _resolve_bake_source(c, target):
@@ -73,9 +75,9 @@ def _prepare_targets(target, img):
     나머지 슬롯의 (원본과 공유된) 재질 이미지에 결과가 덮어써진다.
     반환: (준비된 [(재질, 베이크 노드, BSDF)], 실패 시 원복 기록)
     """
-    mats = target.data.materials
+    slots = target.material_slots  # 오브젝트에 연결된 슬롯도 화면에 보이는 재질을 바꾼다
     undo = {
-        "slot_mats": list(mats),
+        "slot_mats": [s.material for s in slots],
         "active_index": target.active_material_index,
         "created_mats": [],
         "created_nodes": [],
@@ -83,20 +85,21 @@ def _prepare_targets(target, img):
         "base_links": [],
     }
     baked_mat = None
-    if len(mats) == 0:
+    if len(slots) == 0:
         baked_mat = _new_baked_material(target)
         undo["created_mats"].append(baked_mat)
-        mats.append(baked_mat)
+        target.data.materials.append(baked_mat)
     else:
-        for i, mat in enumerate(list(mats)):
+        for slot in slots:
+            mat = slot.material
             if _is_protected_material(target, mat):
                 if baked_mat is None:
                     baked_mat = _new_baked_material(target)
                     undo["created_mats"].append(baked_mat)
-                mats[i] = baked_mat
+                slot.material = baked_mat
 
     prepared = []
-    for mat in dict.fromkeys(m for m in mats if m is not None):
+    for mat in dict.fromkeys(s.material for s in target.material_slots if s.material is not None):
         nt = mat.node_tree
         bsdf = next((n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'), None)
         if bsdf is None:
@@ -140,15 +143,13 @@ def _rollback_targets(target, undo):
         if mat not in created:
             mat.node_tree.nodes.remove(node)
 
-    mats = target.data.materials
     prev = undo["slot_mats"]
     if not prev:
-        mats.clear()  # materials.pop()은 오브젝트 슬롯 수를 갱신하지 않으므로 clear() 사용
+        target.data.materials.clear()  # materials.pop()은 오브젝트 슬롯 수를 갱신하지 않으므로 clear() 사용
     else:
-        for i, m in enumerate(prev):
-            if i < len(mats):
-                mats[i] = m
-    target.active_material_index = min(undo["active_index"], max(len(mats) - 1, 0))
+        for slot, mat in zip(target.material_slots, prev):
+            slot.material = mat
+    target.active_material_index = min(undo["active_index"], max(len(target.material_slots) - 1, 0))
     for mat in undo["created_mats"]:
         bpy.data.materials.remove(mat)
 
@@ -163,7 +164,7 @@ def _bake_resolution(setting, source):
 
 
 def _surface_points(me, matrix):
-    """표면 전체에 면적 비례로 고르게 뿌린 월드 좌표 점. 면적이 없으면 None.
+    """표면 전체에 면적 비례로 고르게 뿌린 월드 좌표 (점, 면 방향). 면적이 없으면 None.
 
     면마다 한 점씩 재면 잘게 나뉜 작은 면이 넓은 면의 거리를 가린다.
     """
@@ -176,7 +177,8 @@ def _surface_points(me, matrix):
     me.loop_triangles.foreach_get("vertices", idx)
     tri = co[idx.reshape(-1, 3)]
     e1, e2 = tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]
-    area = np.linalg.norm(np.cross(e1, e2), axis=1)
+    normal = np.cross(e1, e2)
+    area = np.linalg.norm(normal, axis=1)
     if not area.sum() > 0:
         return None
     rng = np.random.default_rng(0)  # 같은 입력이면 같은 결과
@@ -184,7 +186,17 @@ def _surface_points(me, matrix):
     r = rng.random((_DISTANCE_SAMPLES, 2))
     flip = r.sum(axis=1) > 1
     r[flip] = 1 - r[flip]
-    return tri[pick, 0] + e1[pick] * r[:, :1] + e2[pick] * r[:, 1:]
+    return tri[pick, 0] + e1[pick] * r[:, :1] + e2[pick] * r[:, 1:], normal[pick] / area[pick, None]
+
+
+def _faces_source(src, to_src, co, normal, limit):
+    """면 앞뒤로 limit(월드 거리) 안에 원본이 있는지 (평평한 면으로 덮은 홈의 바닥 등)."""
+    origin = to_src @ co
+    for side in (normal, -normal):
+        hit, loc, _no, _idx = src.ray_cast(origin, to_src.to_3x3() @ side)
+        if hit and (src.matrix_world @ loc - co).length <= limit:
+            return True
+    return False
 
 
 def _measured_distance(c, source, target):
@@ -198,19 +210,26 @@ def _measured_distance(c, source, target):
     scale = [abs(v) for v in tgt.matrix_world.to_scale()]
     if min(scale) == 0 or src.matrix_world.determinant() == 0 or not len(src.data.polygons):
         return None
-    points = _surface_points(tgt.data, tgt.matrix_world)
-    if points is None:
+    samples = _surface_points(tgt.data, tgt.matrix_world)
+    if samples is None:
         return None
+    near = 1e-4 * max(tgt.dimensions)
     to_src = src.matrix_world.inverted()
     dists = []
-    for co in map(Vector, points):
+    for co, normal in zip(map(Vector, samples[0]), map(Vector, samples[1])):
         ok, loc, _no, _idx = src.closest_point_on_mesh(to_src @ co)
-        if ok:
-            dists.append((src.matrix_world @ loc - co).length)
+        if not ok:
+            continue
+        gap = src.matrix_world @ loc - co
+        # 가장 가까운 원본이 면의 옆쪽이고 맞은편에도 닿을 만한 원본이 없으면 막은 구멍 등이다.
+        # 이 거리까지 넣으면 정상인 면에서도 멀리 있는 다른 면의 색을 굽게 된다.
+        if (gap.length <= near or abs(gap.dot(normal)) >= _FACING * gap.length
+                or _faces_source(src, to_src, co, normal, 2 * gap.length)):
+            dists.append(gap.length)
     if not dists:
         return None
     # 원본에 구멍이 있는 등 유난히 먼 1%는 제외한다 (그 부분은 사용자 거리로 구운 결과가 남는다).
-    reach = max(2 * float(np.percentile(dists, 99)), 1e-4 * max(tgt.dimensions))
+    reach = max(2 * float(np.percentile(dists, 99)), near)
     extrusion = reach / min(scale)
     return extrusion, extrusion * max(scale) + reach
 
@@ -266,6 +285,9 @@ class MANUAL_OT_bake_base_color(bpy.types.Operator):
         if is_protected_original(target):
             self.report({'WARNING'}, PROTECTED_ORIGINAL_MSG)
             return {'CANCELLED'}
+        if is_library_linked(target):
+            self.report({'WARNING'}, LIBRARY_LINKED_MSG)
+            return {'CANCELLED'}
         if not target.data.uv_layers:
             self.report({'WARNING'}, "타깃 메시에 UV 맵이 없어 베이크할 수 없습니다")
             return {'CANCELLED'}
@@ -290,6 +312,7 @@ class MANUAL_OT_bake_base_color(bpy.types.Operator):
         settings = c.scene.manual_assist
         res = _bake_resolution(settings.bake_resolution, source)
         img, replaced_img, created_img = _bake_image_for(target, res)
+        prev_pixels = None if created_img else _read_pixels(img)
         prepared, target_undo = _prepare_targets(target, img)
 
         scene = c.scene
@@ -353,17 +376,18 @@ class MANUAL_OT_bake_base_color(bpy.types.Operator):
             c.view_layer.objects.active = target
 
             measured = _measured_distance(c, source, target) if settings.bake_auto_distance else None
-            if measured is None:
-                _run_bake()
-            else:
+            with source_colors(source):
                 # 넓은 거리는 옆에 있는 다른 면의 색을 집어올 수 있다. 실제 거리로 한 번 더 굽고,
                 # 닿지 않은 픽셀만 사용자 거리의 결과로 채운다. Blender의 마진은 닿지 않은 픽셀까지
                 # 덮으므로 두 번 모두 마진 없이 굽고 합친 뒤에 채운다.
-                bake_settings.margin = 0
+                if measured is not None:
+                    bake_settings.margin = 0
                 _run_bake()
-                wide = _read_pixels(img)
-                bake_settings.cage_extrusion, bake_settings.max_ray_distance = measured
-                _run_bake()
+                if measured is not None:
+                    wide = _read_pixels(img)
+                    bake_settings.cage_extrusion, bake_settings.max_ray_distance = measured
+                    _run_bake()
+            if measured is not None:
                 pixels = _read_pixels(img)
                 missed = pixels[:, 3] == 0
                 pixels[missed] = wide[missed]
@@ -375,6 +399,11 @@ class MANUAL_OT_bake_base_color(bpy.types.Operator):
             _rollback_targets(target, target_undo)
             if created_img:
                 bpy.data.images.remove(img)
+            else:
+                # 같은 이미지에 다시 굽던 중이면 이전 베이크와 그 위에 칠한 내용을 되살린다.
+                img.pixels.foreach_set(prev_pixels.ravel())
+                img.update()
+                img.pack()
         finally:
             bake_settings.target = prev_target
             bake_settings.use_clear = prev_clear
